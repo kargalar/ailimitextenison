@@ -55,4 +55,16 @@ test("formatCodexRefreshError explains rejected sessions without leaking raw res
     formatCodexRefreshError(401, "unexpected upstream response"),
     "Codex refresh token was rejected (401). Re-add this account with OAuth to refresh its session.",
   );
+  assert.equal(
+    formatCodexRefreshError(
+      401,
+      JSON.stringify({
+        error: {
+          code: "refresh_token_reused",
+          message: "Your refresh token has already been used.",
+        },
+      }),
+    ),
+    "Codex refresh token was rejected (401): refresh_token_reused: Your refresh token has already been used.. Re-add this account with OAuth to refresh its session.",
+  );
 });

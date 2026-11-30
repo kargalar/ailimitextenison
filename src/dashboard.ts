@@ -202,14 +202,18 @@ export class Dashboard implements vscode.Disposable {
           break;
       }
     } catch (error) {
+      const errorMessage =
+        error instanceof Error
+          ? error.message
+          : "The operation could not be completed.";
       void this.panel?.webview.postMessage({
         type: "notice",
         error: true,
-        message:
-          error instanceof Error
-            ? error.message
-            : "The operation could not be completed.",
+        message: errorMessage,
       });
+      if (data.type === "switchAccount") {
+        void vscode.window.showErrorMessage(errorMessage);
+      }
     } finally {
       this.busy = false;
       this.publish();

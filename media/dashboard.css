@@ -1228,6 +1228,38 @@ input[type="number"] {
   font-size: 10px;
   padding: 14px;
 }
+.gemini-quota-summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+}
+.gemini-quota-summary:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.gemini-quota-summary.unavailable {
+  color: var(--muted);
+}
+.gemini-quota-summary.warning strong { color: var(--yellow); }
+.gemini-quota-summary.orange strong { color: var(--orange); }
+.gemini-quota-summary.danger strong { color: var(--red); }
+.saved-account-reset-credits {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--accent-wash);
+  color: var(--accent);
+  font-size: 11px;
+}
 .quota-err-text {
   color: var(--orange);
 }

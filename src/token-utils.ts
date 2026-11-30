@@ -37,12 +37,22 @@ export function formatCodexRefreshError(
   let detail = "";
   try {
     const parsed = JSON.parse(responseBody) as Record<string, unknown>;
+    const errObj =
+      parsed.error && typeof parsed.error === "object"
+        ? (parsed.error as Record<string, unknown>)
+        : undefined;
     const error =
-      typeof parsed.error === "string" ? parsed.error : undefined;
+      typeof parsed.error === "string"
+        ? parsed.error
+        : typeof errObj?.code === "string"
+          ? errObj.code
+          : undefined;
     const description =
       typeof parsed.error_description === "string"
         ? parsed.error_description
-        : undefined;
+        : typeof errObj?.message === "string"
+          ? errObj.message
+          : undefined;
     detail = [error, description].filter(Boolean).join(": ");
   } catch {
     // Ignore unstructured responses to avoid showing arbitrary response content.

@@ -8,6 +8,11 @@ import { promisify } from "node:util";
 import * as http from "node:http";
 import * as https from "node:https";
 import { AccountDirectory, readClaudeAccount } from "./accounts";
+import {
+  parseResetCreditCount,
+  ResetCreditSnapshot,
+  resetCreditsForAccount,
+} from "./codex-reset-credits";
 import { Dashboard } from "./dashboard";
 import {
   AccountIdentity,
@@ -15,11 +20,22 @@ import {
   DisplaySettings,
   INDICATORS,
   IndicatorId,
+  KnownAccount,
   ProviderId,
+  ProviderQuota,
   QuotaWindow,
-  getRingIcon,
+  formatCountdownFromEpochMs,
   statusText,
 } from "./dashboard-model";
+import {
+  GEMINI_INDICATOR_LABELS,
+  GeminiIndicator,
+  geminiSubscriptionWindows,
+  getGeminiIndicator,
+  parseGeminiQuotaSummary,
+  readAntigravityCliQuota,
+  selectGeminiStatusWindows,
+} from "./gemini-quota";
 
 const execFileAsync = promisify(execFile);
 const APP_SERVER_TIMEOUT_MS = 15_000;
@@ -79,31 +95,18 @@ type AntigravityConnection = {
   csrfToken: string;
 };
 
-type AntigravityQuotaBucket = {
-  window?: string;
-  remainingFraction?: number;
-  resetTime?: string;
-  disabled?: boolean;
-};
-
-type AntigravityQuotaResponse = {
+type AntigravityUserResponse = {
   userStatus?: {
     email?: string;
     name?: string;
     planStatus?: { planInfo?: { planName?: string } };
   };
-  response?: {
-    groups?: Array<{
-      displayName?: string;
-      buckets?: AntigravityQuotaBucket[];
-    }>;
-  };
 };
 
-type AntigravityQuotaGroup = {
-  key: "gemini" | "gptClaude" | "argon";
-  label: string;
-  buckets: AntigravityQuotaBucket[];
+type LocalGeminiQuota = {
+  windows: QuotaWindow[];
+  identity?: AccountIdentity;
+  source: string;
 };
 
 type UsageWindow = {
@@ -147,10 +150,6 @@ export function activate(context: vscode.ExtensionContext): void {
   const accounts = new AccountDirectory(context, () => dashboard?.publish());
   let dashboardRefreshing = false;
   let codexErrorMessage: string | undefined;
-  let antigravityIdentity: AccountIdentity = {
-    provider: "gemini",
-    connected: false,
-  };
   const item = vscode.window.createStatusBarItem(
     vscode.StatusBarAlignment.Right,
     100,
@@ -165,8 +164,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   const geminiItems: Array<{
     item: vscode.StatusBarItem;
-    key: AntigravityQuotaGroup["key"];
-    label: string;
+    key: GeminiIndicator;
   }> = [
     {
       item: vscode.window.createStatusBarItem(
@@ -174,7 +172,6 @@ export function activate(context: vscode.ExtensionContext): void {
         98,
       ),
       key: "gemini",
-      label: "Gemini",
     },
     {
       item: vscode.window.createStatusBarItem(
@@ -182,7 +179,6 @@ export function activate(context: vscode.ExtensionContext): void {
         97,
       ),
       key: "argon",
-      label: "Argon",
     },
     {
       item: vscode.window.createStatusBarItem(
@@ -190,7 +186,6 @@ export function activate(context: vscode.ExtensionContext): void {
         96,
       ),
       key: "gptClaude",
-      label: "Other",
     },
   ];
   item.command = "codexUsage.openMenu";
@@ -203,42 +198,96 @@ export function activate(context: vscode.ExtensionContext): void {
   claudeItem.text = `${PROVIDER_ICONS.claude} Claude limits loading`;
   claudeItem.tooltip = "Loading Claude subscription limits";
   if (isIndicatorVisible("claude")) claudeItem.show();
-  for (const { item: geminiItem, label, key } of geminiItems) {
+  for (const { item: geminiItem, key } of geminiItems) {
     geminiItem.command = "codexUsage.openMenu";
-    geminiItem.text = `${PROVIDER_ICONS.gemini} ${label} quota data pending`;
-    geminiItem.tooltip = "Antigravity must be open and signed in";
+    geminiItem.text = `${PROVIDER_ICONS.gemini} ${GEMINI_INDICATOR_LABELS[key]} quota data pending`;
+    geminiItem.tooltip = "Reading Antigravity quotas";
     if (isIndicatorVisible(key)) geminiItem.show();
   }
 
   let windows: RenderedWindow[] = [];
   let planType: string | null | undefined;
   let lastUpdatedAt: Date | undefined;
-  let availableResetCount: number | undefined;
+  let liveResetCredits: ResetCreditSnapshot | undefined;
   let claudeWindows: RenderedWindow[] = [];
   let claudeLastUpdatedAt: Date | undefined;
   let claudeErrorMessage: string | undefined;
-  let antigravityGroups: AntigravityQuotaGroup[] = [];
-  let antigravityLastUpdatedAt: Date | undefined;
+  let localGeminiQuota: (LocalGeminiQuota & { updatedAt: string }) | undefined;
   let antigravityErrorMessage: string | undefined;
-  let refreshInProgress = false;
+  let refreshInProgress: Promise<void> | undefined;
   let claudeRefreshInProgress = false;
-  let antigravityRefreshInProgress = false;
   let resetInProgress = false;
+  let codexSwitchInProgress = false;
+
+  const getActiveCodexAccount = (): KnownAccount | undefined =>
+    accounts.list("codex").find((account) => account.active);
+
+  const toRenderedCodexWindows = (account?: KnownAccount): RenderedWindow[] =>
+    (account?.windows ?? []).map((w) => ({
+      label: w.label === "5h" ? "5-hour" : w.label === "7d" ? "Week" : w.label,
+      remainingPercent: w.remainingPercent,
+      resetsAt: w.resetsAt ? Math.floor(w.resetsAt / 1000) : undefined,
+      duration:
+        w.label === "5h" || /5\s?[- ]?hour/i.test(w.label)
+          ? 300
+          : w.label === "7d" || /week/i.test(w.label)
+            ? 10080
+            : 0,
+    }));
+
+  const applyCodexWindowsFromAccount = (account?: KnownAccount): boolean => {
+    const mapped = toRenderedCodexWindows(account);
+    if (mapped.length === 0) return false;
+    windows = mapped;
+    planType = account?.plan;
+    codexErrorMessage = undefined;
+    lastUpdatedAt = new Date();
+    return true;
+  };
+
+  const getActiveResetCredits = (): ResetCreditSnapshot | undefined =>
+    resetCreditsForAccount(getActiveCodexAccount(), liveResetCredits);
 
   const updateResetStatus = (): void => {
+    const credits = getActiveResetCredits();
     if (
       !isIndicatorVisible("codex") ||
       !getDisplaySettings().showResetCredits ||
-      availableResetCount === undefined ||
-      availableResetCount <= 0
+      !credits ||
+      credits.count === 0
     ) {
       resetItem.hide();
       return;
     }
 
-    resetItem.text = `Reset ${availableResetCount ?? "—"}`;
-    resetItem.tooltip = `${availableResetCount} reset credit(s) available. Clicking checks limit eligibility and asks for confirmation before use.`;
+    resetItem.text = `Reset ${credits.count}`;
+    const countLabel = credits.stale ? "Last known reset credits" : "Reset credits available";
+    resetItem.tooltip = `${countLabel}: ${credits.count}. Clicking checks limit eligibility and asks for confirmation before use.`;
     resetItem.show();
+  };
+
+  const readCodexQuota = async (): Promise<RateLimitResponse | undefined> => {
+    const accountId = getActiveCodexAccount()?.id;
+    const isCurrent = (): boolean =>
+      !codexSwitchInProgress && getActiveCodexAccount()?.id === accountId;
+    let response: RateLimitResponse | undefined;
+    try {
+      response = await readRateLimits();
+      return isCurrent() ? response : undefined;
+    } catch (error) {
+      if (isCurrent()) throw error;
+      return undefined;
+    } finally {
+      if (isCurrent()) {
+        const count = parseResetCreditCount(response?.rateLimitResetCredits);
+        if (count !== undefined) {
+          liveResetCredits = { accountId, count, checkedAt: Date.now() };
+        } else if (liveResetCredits && liveResetCredits.accountId === accountId) {
+          liveResetCredits = { ...liveResetCredits, stale: true };
+        }
+        updateResetStatus();
+      }
+    }
   };
 
   const updateStatus = (): void => {
@@ -257,6 +306,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     const primary = selectStatusWindow(windows);
     const remainingTime = formatRemainingTime(primary.resetsAt);
+    const credits = getActiveResetCredits();
     item.text = statusText(
       PROVIDER_ICONS.codex,
       "Codex",
@@ -270,6 +320,9 @@ export function activate(context: vscode.ExtensionContext): void {
       "Codex usage limits",
       ...windows.map(formatWindow),
       planType ? `Plan: ${planType}` : undefined,
+      credits
+        ? `Reset credits: ${credits.count}${credits.stale ? " (last known)" : ""}`
+        : undefined,
       lastUpdatedAt
         ? `Last updated: ${lastUpdatedAt.toLocaleTimeString("en-US")}`
         : undefined,
@@ -317,22 +370,70 @@ export function activate(context: vscode.ExtensionContext): void {
     claudeItem.show();
   };
 
+  const getGeminiQuota = (
+    activeAccount?: KnownAccount,
+  ): Omit<ProviderQuota, "id" | "name"> => {
+    if (localGeminiQuota && !accounts.isManuallySwitched("gemini")) {
+      const { windows, identity, source, updatedAt } = localGeminiQuota;
+      const email = identity?.email?.toLowerCase();
+      const account = email && activeAccount?.email?.toLowerCase() === email
+        ? activeAccount
+        : undefined;
+      return {
+        windows: windows.map((window) => ({
+          ...window,
+          resetLabel: formatCountdownFromEpochMs(window.resetsAt),
+        })),
+        source,
+        updatedAt,
+        account,
+        localSession: !account,
+        error: undefined,
+      };
+    }
+
+    return {
+      windows: geminiSubscriptionWindows(activeAccount?.windows),
+      source: "Google • CloudCode OAuth",
+      account: activeAccount,
+      updatedAt: activeAccount?.updatedAt,
+      localSession: false,
+      error: activeAccount?.error ?? antigravityErrorMessage,
+    };
+  };
+
   const updateAntigravityStatus = (): void => {
-    for (const { item: statusItem, key, label } of geminiItems) {
+    const activeAccount = accounts.list("gemini").find((account) => account.active);
+    const quota = getGeminiQuota(activeAccount);
+    const selected = selectGeminiStatusWindows(quota.windows);
+    const settings = getDisplaySettings();
+    const updatedAt = quota.updatedAt && /^\d{4}-\d{2}-\d{2}T/.test(quota.updatedAt)
+      ? new Date(quota.updatedAt).toLocaleTimeString("en-US")
+      : quota.updatedAt;
+    let showedError = false;
+    for (const { item: statusItem, key } of geminiItems) {
       if (!isIndicatorVisible(key)) {
         statusItem.hide();
         continue;
       }
 
-      const group = antigravityGroups.find(
-        (candidate) => candidate.key === key,
-      );
-      if (!group) {
-        if (antigravityErrorMessage) {
+      const primary = selected[key];
+      if (!primary) {
+        if (quota.error && quota.windows.length === 0 && !showedError) {
           statusItem.text = `$(warning) ${PROVIDER_ICONS.gemini} Antigravity quota unavailable`;
           statusItem.color = undefined;
           statusItem.backgroundColor = undefined;
-          statusItem.tooltip = antigravityErrorMessage;
+          statusItem.tooltip = quota.error;
+          statusItem.show();
+          showedError = true;
+        } else if (key === "gemini" && quota.windows.length > 0) {
+          const icon = PROVIDER_ICONS.gemini;
+          statusItem.text = settings.statusBarStyle === "icon"
+            ? icon
+            : `${settings.showIcons ? `${icon} ` : ""}Gemini —`;
+          statusItem.color = undefined;
+          statusItem.backgroundColor = undefined;
+          statusItem.tooltip = `Gemini model quota unavailable from ${quota.source}.`;
           statusItem.show();
         } else {
           statusItem.hide();
@@ -340,29 +441,26 @@ export function activate(context: vscode.ExtensionContext): void {
         continue;
       }
 
-      const primaryBucket = selectAntigravityStatusBucket(group.buckets);
-      const remainingPercent = getAntigravityRemainingPercent(primaryBucket);
-      statusItem.text = antigravityStatusText(
+      const label = GEMINI_INDICATOR_LABELS[key];
+      const displaySettings = settings.statusBarStyle === "compact" && key !== "gemini"
+        ? { ...settings, statusBarStyle: "full" as const }
+        : settings;
+      statusItem.text = statusText(
         PROVIDER_ICONS.gemini,
         label,
-        group.buckets,
-        getDisplaySettings(),
+        primary.remainingPercent,
+        primary.resetLabel,
+        displaySettings,
       );
-      statusItem.color = getStatusBarColor(remainingPercent);
+      statusItem.color = getStatusBarColor(primary.remainingPercent);
       statusItem.backgroundColor = undefined;
       statusItem.tooltip = [
-        `Antigravity ${label} limits`,
-        ...group.buckets.map((bucket) => {
-          const bucketLabel =
-            bucket.window === "weekly" ? "Weekly limit" : "5-hour limit";
-          const resetLabel =
-            bucket.window === "weekly" ? "Weekly reset" : "Reset";
-          return `${bucketLabel}: ${getAntigravityRemainingPercent(bucket)}% remaining · ${resetLabel}: ${formatRemainingTime(getAntigravityResetTimestamp(bucket.resetTime))}`;
-        }),
-        antigravityLastUpdatedAt
-          ? `Last updated: ${antigravityLastUpdatedAt.toLocaleTimeString("en-US")}`
-          : undefined,
-        "Click to refresh or choose visible limits",
+        `${label} limits · ${quota.source}`,
+        ...quota.windows
+          .filter((window) => getGeminiIndicator(window) === key)
+          .map((window) => `${window.label}: ${window.remainingPercent}% remaining · Reset: ${window.resetLabel}`),
+        updatedAt ? `Last updated: ${updatedAt}` : undefined,
+        quota.error,
       ]
         .filter((line): line is string => line !== undefined)
         .join("\n");
@@ -370,19 +468,15 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const refresh = async (showErrors: boolean): Promise<void> => {
-    if (refreshInProgress) return;
-    refreshInProgress = true;
-
+  const refreshCodex = async (showErrors: boolean): Promise<void> => {
     try {
-      const result = await readRateLimits();
+      const result = await readCodexQuota();
+      if (!result) return;
       codexErrorMessage = undefined;
       const rateLimit = selectCodexLimit(result);
       windows = renderWindows(rateLimit);
       planType = rateLimit.planType;
-      availableResetCount = result.rateLimitResetCredits?.availableCount;
       lastUpdatedAt = new Date();
-      updateResetStatus();
       if (windows.length === 0) {
         if (!isIndicatorVisible("codex")) {
           item.hide();
@@ -399,9 +493,11 @@ export function activate(context: vscode.ExtensionContext): void {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       codexErrorMessage = message;
+      if (applyCodexWindowsFromAccount(getActiveCodexAccount())) {
+        updateStatus();
+        return;
+      }
       windows = [];
-      availableResetCount = undefined;
-      updateResetStatus();
       if (!isIndicatorVisible("codex")) {
         item.hide();
         return;
@@ -415,9 +511,14 @@ export function activate(context: vscode.ExtensionContext): void {
           `Could not retrieve Codex limits: ${message}`,
         );
       }
-    } finally {
-      refreshInProgress = false;
     }
+  };
+
+  const refresh = (showErrors: boolean): Promise<void> => {
+    refreshInProgress ??= refreshCodex(showErrors).finally(() => {
+      refreshInProgress = undefined;
+    });
+    return refreshInProgress;
   };
 
   const refreshClaude = async (showErrors: boolean): Promise<void> => {
@@ -447,141 +548,46 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const refreshAntigravity = async (showErrors: boolean): Promise<void> => {
-    if (antigravityRefreshInProgress) return;
-    antigravityRefreshInProgress = true;
-    try {
-      let localSucceeded = false;
-      try {
-        const response = await fetchAntigravityQuota();
-        const groups = parseAntigravityQuotaGroups(response);
-        if (groups.length > 0) {
-          antigravityGroups = groups;
-          antigravityIdentity = {
-            provider: "gemini",
-            connected: true,
-            email:
-              typeof response.userStatus?.email === "string"
-                ? response.userStatus.email
-                : undefined,
-            name:
-              typeof response.userStatus?.name === "string"
-                ? response.userStatus.name
-                : undefined,
-            plan:
-              typeof response.userStatus?.planStatus?.planInfo?.planName ===
-              "string"
-                ? response.userStatus.planStatus.planInfo.planName
-                : undefined,
-            detail: response.userStatus?.email
-              ? undefined
-              : "Connected to the local quota service; account email was not provided.",
-          };
-          antigravityErrorMessage = undefined;
-          antigravityLastUpdatedAt = new Date();
-          localSucceeded = true;
-
-          const localWindows: QuotaWindow[] = groups.flatMap((group) =>
-            group.buckets.map((bucket) => {
-              const resetsAt = getAntigravityResetTimestamp(bucket.resetTime);
-              return {
-                label:
-                  group.label +
-                  " · " +
-                  (bucket.window === "weekly" ? "Weekly" : "5-hour"),
-                remainingPercent: getAntigravityRemainingPercent(bucket),
-                resetsAt: resetsAt ? resetsAt * 1000 : undefined,
-                resetLabel: formatRemainingTime(resetsAt),
-              };
-            }),
-          );
-          await accounts.syncActiveAccountWindows(
-            "gemini",
-            localWindows,
-            antigravityIdentity,
-          );
-        }
-      } catch {
-        localSucceeded = false;
-      }
-
-      if (!localSucceeded) {
-        const activeGeminiAccount = accounts
-          .list()
-          .find((a) => a.provider === "gemini" && a.active);
-
-        if (
-          activeGeminiAccount &&
-          activeGeminiAccount.windows &&
-          activeGeminiAccount.windows.length > 0
-        ) {
-          antigravityIdentity = {
-            provider: "gemini",
-            connected: true,
-            email: activeGeminiAccount.email,
-            name: activeGeminiAccount.name,
-            plan: activeGeminiAccount.plan,
-          };
-          antigravityGroups = activeGeminiAccount.windows.map((w) => {
-            const isArgon = /argon/i.test(w.label);
-            const isGemini = /gemini/i.test(w.label);
-            return {
-              key: isArgon ? "argon" : isGemini ? "gemini" : "gptClaude",
-              label: isArgon ? "Argon" : isGemini ? "Gemini" : "Other",
-              buckets: [
-                {
-                  window: "weekly",
-                  remainingFraction: w.remainingPercent / 100,
-                  resetTime: w.resetsAt
-                    ? new Date(w.resetsAt).toISOString()
-                    : undefined,
-                },
-              ],
-            };
-          });
-          antigravityErrorMessage = undefined;
-          antigravityLastUpdatedAt = new Date();
-        } else {
-          antigravityErrorMessage =
-            "No available limits were found in the Antigravity quota response.";
-          antigravityGroups = [];
-          antigravityIdentity = {
-            provider: "gemini",
-            connected: false,
-            detail: antigravityErrorMessage,
-          };
-        }
-      }
-
-      updateAntigravityStatus();
-    } catch (error) {
-      antigravityErrorMessage =
-        error instanceof Error ? error.message : String(error);
-      antigravityGroups = [];
-      antigravityIdentity = {
-        provider: "gemini",
-        connected: false,
-        detail: antigravityErrorMessage,
-      };
-      updateAntigravityStatus();
-      if (showErrors) {
-        void vscode.window.showErrorMessage(
-          `Could not retrieve Gemini limits: ${antigravityErrorMessage}`,
-        );
-      }
-    } finally {
-      antigravityRefreshInProgress = false;
-    }
-  };
-
   const refreshAll = async (showErrors: boolean): Promise<void> => {
     if (dashboardRefreshing) return;
     dashboardRefreshing = true;
     dashboard?.publish();
     try {
+      const localQuotaRequest: Promise<{ quota?: LocalGeminiQuota; error?: string }> =
+        accounts.isManuallySwitched("gemini")
+          ? Promise.resolve({})
+          : readLocalGeminiQuota().then(
+              (quota) => ({ quota }),
+              (error: Error) => ({ error: error.message }),
+            );
       await accounts.ensureInitialized();
       await accounts.discoverLocalAccounts();
-      await accounts.refreshAllAccountQuotas();
+
+      const { quota, error } = await localQuotaRequest;
+      antigravityErrorMessage = error;
+      localGeminiQuota = quota && { ...quota, updatedAt: new Date().toISOString() };
+      const identity = quota?.identity;
+      let syncedAccountId: string | undefined;
+      if (quota && identity?.email && !accounts.isManuallySwitched("gemini")) {
+        await accounts.record([identity]);
+        await accounts.syncActiveAccountWindows("gemini", quota.windows, identity);
+        const email = identity.email.toLowerCase();
+        syncedAccountId = accounts.list("gemini").find(
+          (account) => account.email?.toLowerCase() === email && account.active,
+        )?.id;
+      }
+      if (quota) updateAntigravityStatus();
+      await accounts.refreshAllAccountQuotas(syncedAccountId);
+      if (!quota) updateAntigravityStatus();
+
+      if (
+        showErrors &&
+        error &&
+        !quota &&
+        !accounts.list("gemini").some((account) => account.active && account.windows?.length)
+      ) {
+        void vscode.window.showErrorMessage(`Could not retrieve Gemini limits: ${error}`);
+      }
 
       const [codexAccount, claudeAccount] = await Promise.all([
         appServerRequest<{
@@ -617,13 +623,9 @@ export function activate(context: vscode.ExtensionContext): void {
       ]);
       await accounts.record([codexAccount, claudeAccount]);
       await Promise.all([
-        refresh(showErrors),
+        resetInProgress || codexSwitchInProgress ? undefined : refresh(showErrors),
         refreshClaude(showErrors),
-        refreshAntigravity(showErrors),
       ]);
-      if (antigravityIdentity.connected) {
-        await accounts.record([antigravityIdentity]);
-      }
     } finally {
       dashboardRefreshing = false;
       dashboard?.publish();
@@ -632,7 +634,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const useResetCredit = async (): Promise<void> => {
     if (resetInProgress) return;
-    if (refreshInProgress) {
+    if (refreshInProgress || codexSwitchInProgress) {
       void vscode.window.showInformationMessage(
         "Limits are updating; try again shortly.",
       );
@@ -640,12 +642,14 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     resetInProgress = true;
+    const accountId = getActiveCodexAccount()?.id;
     try {
-      const latestResult = await readRateLimits();
+      const latestResult = await readCodexQuota();
+      if (!latestResult) return;
       const latestLimit = selectCodexLimit(latestResult);
       windows = renderWindows(latestLimit);
       planType = latestLimit.planType;
-      availableResetCount = latestResult.rateLimitResetCredits?.availableCount;
+      const availableResetCount = parseResetCreditCount(latestResult.rateLimitResetCredits);
       lastUpdatedAt = new Date();
       updateResetStatus();
       updateStatus();
@@ -667,6 +671,9 @@ export function activate(context: vscode.ExtensionContext): void {
         "Use one reset credit",
       );
       if (confirmed !== "Use one reset credit") return;
+      if (getActiveCodexAccount()?.id !== accountId) {
+        throw new Error("The active Codex account changed. Check its reset credits and try again.");
+      }
 
       const idempotencyKey =
         context.globalState.get<string>(RESET_ATTEMPT_STORAGE_KEY) ??
@@ -677,6 +684,17 @@ export function activate(context: vscode.ExtensionContext): void {
       );
       const result = await consumeResetCredit(idempotencyKey);
       await context.globalState.update(RESET_ATTEMPT_STORAGE_KEY, undefined);
+      if (
+        liveResetCredits &&
+        liveResetCredits.accountId === accountId &&
+        (result.outcome === "reset" || result.outcome === "noCredit")
+      ) {
+        liveResetCredits = {
+          ...liveResetCredits,
+          count: result.outcome === "noCredit" ? 0 : availableResetCount - 1,
+          checkedAt: Date.now(),
+        };
+      }
       if (result.outcome === "reset") {
         void vscode.window.showInformationMessage(
           "One reset credit was used.",
@@ -707,6 +725,7 @@ export function activate(context: vscode.ExtensionContext): void {
     } finally {
       resetInProgress = false;
       updateResetStatus();
+      dashboard?.publish();
     }
   };
 
@@ -735,34 +754,7 @@ export function activate(context: vscode.ExtensionContext): void {
       : windows.length > 0
         ? quotaWindows(windows)
         : (activeCodexAcc?.windows ?? []);
-    const geminiWins =
-      accounts.isManuallySwitched("gemini")
-        ? (activeGeminiAcc?.windows ?? [])
-        : antigravityGroups.length > 0
-        ? antigravityGroups.flatMap((group) => {
-            const weekly = group.buckets.find((b) => b.window === "weekly");
-            const isWeeklyZero =
-              weekly !== undefined &&
-              getAntigravityRemainingPercent(weekly) === 0;
-
-            return group.buckets.map((bucket) => {
-              const resetsAt = getAntigravityResetTimestamp(bucket.resetTime);
-              const remaining =
-                bucket.window === "5h" && isWeeklyZero
-                  ? 0
-                  : getAntigravityRemainingPercent(bucket);
-              return {
-                label:
-                  group.label +
-                  " · " +
-                  (bucket.window === "weekly" ? "Weekly" : "5-hour"),
-                remainingPercent: remaining,
-                resetsAt,
-                resetLabel: formatRemainingTime(resetsAt),
-              };
-            });
-          })
-        : (activeGeminiAcc?.windows ?? []);
+    const geminiQuota = getGeminiQuota(activeGeminiAcc);
     const claudeWins = accounts.isManuallySwitched("claude")
       ? (activeClaudeAcc?.windows ?? [])
       : claudeWindows.length > 0
@@ -770,12 +762,22 @@ export function activate(context: vscode.ExtensionContext): void {
         : (activeClaudeAcc?.windows ?? []);
 
     const mappedAccounts = allAccounts.map((acc) => {
-      if (acc.provider === "gemini" && acc.active && geminiWins.length > 0) {
-        return { ...acc, windows: geminiWins };
+      if (acc.provider === "gemini") {
+        const windows = geminiSubscriptionWindows(acc.windows);
+        return { ...acc, windows, geminiLimit: selectGeminiStatusWindows(windows).gemini };
+      }
+      if (acc.provider === "codex") {
+        const credits = resetCreditsForAccount(acc, liveResetCredits);
+        return {
+          ...acc,
+          resetCredits: credits?.count,
+          resetCreditsStale: credits?.stale,
+        };
       }
       return acc;
     });
 
+    const activeCredits = resetCreditsForAccount(activeCodexAcc, liveResetCredits);
     return {
       providers: [
         {
@@ -790,11 +792,8 @@ export function activate(context: vscode.ExtensionContext): void {
         {
           id: "gemini",
           name: "Gemini & Antigravity",
-          source: "Google • CloudCode OAuth",
-          account: activeGeminiAcc ?? accounts.get("gemini"),
-          updatedAt: antigravityLastUpdatedAt?.toISOString(),
-          error: geminiWins.length > 0 ? undefined : antigravityErrorMessage,
-          windows: geminiWins,
+          ...geminiQuota,
+          indicatorWindows: selectGeminiStatusWindows(geminiQuota.windows),
         },
         {
           id: "claude",
@@ -808,7 +807,8 @@ export function activate(context: vscode.ExtensionContext): void {
       ],
       accounts: mappedAccounts,
       settings: getDisplaySettings(),
-      resetCredits: availableResetCount ?? 0,
+      resetCredits: activeCredits?.count,
+      resetCreditsStale: activeCredits?.stale,
       refreshing: dashboardRefreshing,
       oauthSession: accounts.getOAuthSessionView(),
     };
@@ -853,35 +853,72 @@ export function activate(context: vscode.ExtensionContext): void {
       return added.email ?? added.provider;
     },
     switchAccount: async (provider, id) => {
-      await accounts.switchTo(id, provider);
-      await accounts.refreshAccountQuota(id);
+      const isCodex = provider === "codex";
+      if (isCodex && resetInProgress) {
+        throw new Error("Finish the open reset credit request before switching Codex accounts.");
+      }
+      if (isCodex) codexSwitchInProgress = true;
+      try {
+        await accounts.switchTo(id, provider);
+        if (isCodex) {
+          liveResetCredits = undefined;
+          updateResetStatus();
+        }
+        await accounts.refreshAccountQuota(id);
+      } finally {
+        if (isCodex) codexSwitchInProgress = false;
+      }
+      if (isCodex) {
+        const switchedAccount = accounts
+          .list("codex")
+          .find((account) => account.id === id);
+        if (!applyCodexWindowsFromAccount(switchedAccount)) {
+          windows = [];
+          planType = switchedAccount?.plan;
+          codexErrorMessage = switchedAccount?.error;
+        }
+        updateStatus();
+        await refreshInProgress;
+        await refresh(false);
+      }
+      if (provider === "gemini") updateAntigravityStatus();
       dashboard?.publish();
       const target = accounts.list().find((a) => a.id === id);
-      const reload = await vscode.window.showInformationMessage(
-        `${provider.toUpperCase()} account changed. Reload the window to apply it to the running app?`,
-        "Reload Window",
-      );
-      if (reload === "Reload Window") {
-        await vscode.commands.executeCommand("workbench.action.reloadWindow");
-      }
+      void vscode.window
+        .showInformationMessage(
+          `${provider.toUpperCase()} account changed. Reload the window to apply it to the running app?`,
+          "Reload Window",
+        )
+        .then((reload) => {
+          if (reload === "Reload Window") {
+            return vscode.commands.executeCommand(
+              "workbench.action.reloadWindow",
+            );
+          }
+          return undefined;
+        });
       return target?.email ?? provider;
     },
     refreshAccount: async (id) => {
       await accounts.refreshAccountQuota(id);
+      if (!resetInProgress && getActiveCodexAccount()?.id === id) {
+        await refresh(false);
+      }
+      updateAntigravityStatus();
       dashboard?.publish();
     },
     forget: async (id) => {
       await accounts.forget(id);
+      updateResetStatus();
+      updateAntigravityStatus();
       dashboard?.publish();
     },
-    reset: async () => {
-      await useResetCredit();
-      dashboard?.publish();
-    },
+    reset: useResetCredit,
   });
 
   const countdownTimer = setInterval(() => {
     updateStatus();
+    updateResetStatus();
     updateClaudeStatus();
     updateAntigravityStatus();
     dashboard?.publish();
@@ -1095,107 +1132,6 @@ function renderClaudeWindows(response: ClaudeUsageResponse): RenderedWindow[] {
   return list;
 }
 
-function parseAntigravityQuotaGroups(
-  response: AntigravityQuotaResponse,
-): AntigravityQuotaGroup[] {
-  return (response.response?.groups ?? []).flatMap((group) => {
-    const sourceLabel = group.displayName?.trim().toLowerCase();
-    const buckets = (group.buckets ?? [])
-      .filter((bucket) => typeof bucket.remainingFraction === "number")
-      .sort(
-        (left, right) =>
-          getAntigravityWindowOrder(left.window) -
-          getAntigravityWindowOrder(right.window),
-      );
-    if (!sourceLabel || buckets.length === 0) return [];
-
-    const weeklyBucket = buckets.find((b) => b.window === "weekly");
-    const isWeeklyZero =
-      weeklyBucket !== undefined &&
-      typeof weeklyBucket.remainingFraction === "number" &&
-      weeklyBucket.remainingFraction <= 0;
-
-    if (isWeeklyZero) {
-      for (const bucket of buckets) {
-        if (bucket.window === "5h") {
-          bucket.remainingFraction = 0;
-        }
-      }
-    }
-
-    const key = sourceLabel.includes("argon")
-      ? "argon"
-      : sourceLabel.includes("gemini")
-        ? "gemini"
-        : "gptClaude";
-    const label =
-      key === "argon" ? "Argon" : key === "gemini" ? "Gemini" : "Other";
-    return [{ key, label, buckets }];
-  });
-}
-
-function getAntigravityWindowOrder(window?: string): number {
-  if (window === "5h") return 0;
-  if (window === "weekly") return 1;
-  return 2;
-}
-
-function selectAntigravityStatusBucket(
-  buckets: AntigravityQuotaBucket[],
-): AntigravityQuotaBucket {
-  const fiveHour = buckets.find((bucket) => bucket.window === "5h");
-  const weekly = buckets.find((bucket) => bucket.window === "weekly");
-
-  if (
-    weekly &&
-    (getAntigravityRemainingPercent(weekly) === 0 || fiveHour?.disabled)
-  ) {
-    return weekly;
-  }
-
-  return fiveHour ?? weekly ?? buckets[0];
-}
-
-function antigravityStatusText(
-  icon: string,
-  label: string,
-  buckets: AntigravityQuotaBucket[],
-  settings: DisplaySettings,
-): string {
-  const iconOnly = settings.statusBarStyle === "icon";
-  const prefix = settings.showIcons || iconOnly ? `${icon} ` : "";
-  if (iconOnly) return prefix.trim();
-
-  const title =
-    settings.statusBarStyle === "full"
-      ? `${label} `
-      : label !== "Gemini"
-        ? `${label} `
-        : "";
-  const bucket = selectAntigravityStatusBucket(buckets);
-  const remaining = getAntigravityRemainingPercent(bucket);
-  const ring = getRingIcon(remaining);
-  const resetTime = settings.showResetTime
-    ? ` · ${formatRemainingTime(getAntigravityResetTimestamp(bucket.resetTime))}`
-    : "";
-  return `${prefix}${title}${remaining}% ${ring}${resetTime}`;
-}
-
-function getAntigravityRemainingPercent(
-  bucket: AntigravityQuotaBucket,
-): number {
-  const fraction = bucket.remainingFraction ?? 0;
-  return Math.max(0, Math.min(100, Math.round(fraction * 100)));
-}
-
-function getAntigravityResetTimestamp(resetTime?: string): number | undefined {
-  if (!resetTime) return undefined;
-  const resetDate = new Date(resetTime);
-  return Number.isFinite(resetDate.getTime())
-    ? Math.floor(resetDate.getTime() / 1000)
-    : undefined;
-}
-
 function formatWindowLabel(durationMins: number): string {
   if (durationMins <= 0) return "Limit";
   if (durationMins <= 300) return "5-hour";
@@ -1332,7 +1268,42 @@ function readClaudeUsage(): Promise<ClaudeUsageResponse> {
   });
 }
 
-async function fetchAntigravityQuota(): Promise<AntigravityQuotaResponse> {
+type AntigravityEndpoint = {
+  port: number;
+  csrfToken: string;
+  protocol: "http" | "https";
+};
+
+let lastAntigravityEndpoint: AntigravityEndpoint | undefined;
+
+async function readLocalGeminiQuota(): Promise<LocalGeminiQuota> {
+  try {
+    return {
+      windows: await readAntigravityCliQuota(),
+      source: "Antigravity CLI",
+    };
+  } catch {
+    if (process.platform === "win32") {
+      try {
+        return await fetchLegacyAntigravityQuota();
+      } catch {
+        // The modern CLI and the legacy service can be installed independently.
+      }
+    }
+    throw new Error("Antigravity quota unavailable. Check the local Antigravity sign-in.");
+  }
+}
+
+async function fetchLegacyAntigravityQuota(): Promise<LocalGeminiQuota> {
+  const previous = lastAntigravityEndpoint;
+  if (previous) {
+    try {
+      return await readLegacyAntigravityQuota(previous);
+    } catch {
+      lastAntigravityEndpoint = undefined;
+    }
+  }
+
   const { stdout } = await execFileAsync(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_CONNECTION_SCRIPT],
@@ -1342,70 +1313,55 @@ async function fetchAntigravityQuota(): Promise<AntigravityQuotaResponse> {
       windowsHide: true,
     },
   );
-  const parsed: unknown = JSON.parse(stdout.trim());
-  const connections = Array.isArray(parsed)
-    ? (parsed as AntigravityConnection[])
-    : [parsed as AntigravityConnection];
-  if (connections.length === 0) {
-    throw new Error(
-      "Antigravity language server was not found or its quota service is unavailable.",
-    );
-  }
-
-  let lastError: Error | undefined;
+  const parsed = JSON.parse(stdout.trim()) as AntigravityConnection[] | AntigravityConnection;
+  const connections = Array.isArray(parsed) ? parsed : [parsed];
   for (const connection of connections) {
-    const ports = Array.isArray(connection.ports)
-      ? connection.ports
-      : [connection.ports];
-    for (const port of [...ports].sort((left, right) => left - right)) {
+    const ports = Array.isArray(connection.ports) ? connection.ports : [connection.ports];
+    for (const port of ports) {
       for (const protocol of ["https", "http"] as const) {
+        if (
+          previous?.port === port &&
+          previous.csrfToken === connection.csrfToken &&
+          previous.protocol === protocol
+        ) continue;
+        const endpoint = { port, csrfToken: connection.csrfToken, protocol };
         try {
-          const response = await requestAntigravityQuota(
-            port,
-            connection.csrfToken,
-            protocol,
-          );
-          const hasUsableGroups = (response.response?.groups ?? []).some(
-            (group) =>
-              (group.buckets ?? []).some(
-                (bucket) => typeof bucket.remainingFraction === "number",
-              ),
-          );
-          if (hasUsableGroups) {
-            try {
-              const identity = await requestAntigravityQuota<
-                Pick<AntigravityQuotaResponse, "userStatus">
-              >(
-                port,
-                connection.csrfToken,
-                protocol,
-                "/exa.language_server_pb.LanguageServerService/GetUserStatus",
-              );
-              response.userStatus = identity.userStatus;
-            } catch {
-              // Quotas remain usable when the local account endpoint is unavailable.
-            }
-            return response;
-          }
-          lastError = new Error(
-            "No available limits were found in the Antigravity quota response.",
-          );
-        } catch (error) {
-          lastError = error instanceof Error ? error : new Error(String(error));
+          const quota = await readLegacyAntigravityQuota(endpoint);
+          lastAntigravityEndpoint = endpoint;
+          return quota;
+        } catch {
+          // A language server may expose multiple ports for different services.
         }
       }
     }
   }
-  throw (
-    lastError ?? new Error("Could not connect to the local Antigravity quota service.")
-  );
+  throw new Error("Antigravity quota unavailable. Check the local Antigravity sign-in.");
 }
 
-function requestAntigravityQuota<T = AntigravityQuotaResponse>(
-  port: number,
-  csrfToken: string,
-  protocol: "http" | "https",
-  path = ANTIGRAVITY_USAGE_API_PATH,
+async function readLegacyAntigravityQuota(endpoint: AntigravityEndpoint): Promise<LocalGeminiQuota> {
+  const windows = parseGeminiQuotaSummary(await requestAntigravityQuota(endpoint, ANTIGRAVITY_USAGE_API_PATH));
+  if (windows.length === 0) throw new Error("Antigravity reported no quotas.");
+
+  const status = await requestAntigravityQuota<AntigravityUserResponse>(
+    endpoint,
+    "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+  ).catch(() => undefined);
+  const user = status?.userStatus;
+  const identity: AccountIdentity | undefined = typeof user?.email === "string" && user.email
+    ? {
+        provider: "gemini",
+        connected: true,
+        email: user.email,
+        name: user.name,
+        plan: user.planStatus?.planInfo?.planName,
+      }
+    : undefined;
+  return { windows, identity, source: "Antigravity IDE" };
+}
+
+function requestAntigravityQuota<T = unknown>(
+  { port, csrfToken, protocol }: AntigravityEndpoint,
+  path: string,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({
@@ -1435,6 +1391,7 @@ function requestAntigravityQuota<T = AntigravityQuotaResponse>(
       (response) => {
         let rawBody = "";
         response.setEncoding("utf8");
+        response.on("error", reject);
         response.on("data", (chunk: string) => (rawBody += chunk));
         response.on("end", () => {
           if (response.statusCode !== 200) {

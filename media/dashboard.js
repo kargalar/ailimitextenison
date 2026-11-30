@@ -280,48 +280,90 @@
     if (resetEl) {
       resetEl.innerHTML =
         state.resetCredits > 0
-          ? `<div class="reset-card"><div><strong>↻ ${state.resetCredits} Codex sıfırlama kredisi</strong><p>Beklemeden uygun bir limiti sıfırlayın. Onay istenir.</p></div><button class="button" data-action="reset">Kredi Kullan</button></div>`
+          ? `<div class="reset-card"><div><strong>↻ ${state.resetCredits} Codex sıfırlama kredisi${state.resetCreditsStale ? " · son bilinen" : ""}</strong><p>Beklemeden uygun bir limiti sıfırlayın. Onay istenir.</p></div><button class="button" data-action="reset">Kredi Kullan</button></div>`
           : "";
     }
   }
 
+  function renderAccountResetCredits(account) {
+    if (account.provider !== "codex") return "";
+    const count = account.resetCredits;
+    const label = Number.isSafeInteger(count) && count >= 0
+      ? `<strong>${count}</strong> sıfırlama hakkı${account.resetCreditsStale ? " · son bilinen" : ""}`
+      : "Sıfırlama hakkı bilgisi yok";
+    return `<div class="saved-account-reset-credits"><span aria-hidden="true">↻</span><span>${label}</span></div>`;
+  }
+
   function renderAccountQuotas(account) {
     const wins = account.windows ?? [];
+    const geminiLimit = account.geminiLimit;
+    const geminiSummary = account.provider === "gemini"
+      ? geminiLimit
+        ? `<div class="gemini-quota-summary ${tone(geminiLimit.remainingPercent)}"><span>Gemini kullanılabilir kota</span><strong>${percent(geminiLimit.remainingPercent)}%</strong></div>`
+        : '<div class="gemini-quota-summary unavailable">Gemini model kotası doğrulanamadı.</div>'
+      : "";
     if (wins.length === 0) {
       if (account.error) {
-        return `<div class="saved-account-quotas empty"><span class="quota-err-text">${escape(account.error)}</span></div>`;
+        return `<div class="saved-account-quotas empty">${geminiSummary}<span class="quota-err-text">${escape(account.error)}</span></div>`;
+      }
+      if (geminiSummary) {
+        return `<div class="saved-account-quotas">${geminiSummary}</div>`;
       }
       return `<div class="saved-account-quotas empty"><span>Kota bilgisi bekleniyor — yenilemek için ↻ butonuna tıklayın</span></div>`;
     }
 
     const getGroupPrefix = (label) =>
       label.includes("·") ? label.split("·")[0].trim().toLowerCase() : "";
+    const exhaustedGroups = new Set(
+      account.provider === "gemini"
+        ? []
+        : wins
+            .filter((w) => /week|7d/i.test(w.label) && percent(w.remainingPercent) === 0)
+            .map((w) => getGroupPrefix(w.label)),
+    );
 
     return `<div class="saved-account-quotas">
+      ${geminiSummary}
       ${wins
         .map((w) => {
-          let pct = percent(w.remainingPercent);
-          const groupPrefix = getGroupPrefix(w.label);
-          const hasZeroWeeklyForGroup = wins.some(
-            (other) =>
-              getGroupPrefix(other.label) === groupPrefix &&
-              /week|7d/i.test(other.label) &&
-              percent(other.remainingPercent) === 0,
-          );
-          if (hasZeroWeeklyForGroup && /5\s?[- ]?hour|5h/i.test(w.label)) {
-            pct = 0;
-          }
+          const pct = exhaustedGroups.has(getGroupPrefix(w.label)) && /5\s?[- ]?hour|5h/i.test(w.label)
+            ? 0
+            : percent(w.remainingPercent);
           const t = tone(pct);
+          const label = account.provider === "gemini"
+            ? w.label.replace(/ · Weekly$/i, " · Haftalık").replace(/ · 5-hour$/i, " · 5 saatlik")
+            : w.label;
           return `<div class="mini-quota ${t}">
             <div class="mini-quota-top">
-              <span class="mini-quota-label">${escape(w.label)}</span>
+              <span class="mini-quota-label">${escape(label)}</span>
               <span class="mini-quota-val"><strong>${pct}%</strong> ${renderProgressRing(pct, t, 13)} <small>↻ ${escape(w.resetLabel)}</small></span>
             </div>
             <progress max="100" value="${pct}"></progress>
           </div>`;
         })
         .join("")}
+      ${account.provider === "gemini" && account.error
+        ? `<span class="quota-err-text">${escape(account.error)}</span>`
+        : ""}
     </div>`;
+  }
+
+  function renderLocalGeminiQuota() {
+    if (accountFilter !== "all" && accountFilter !== "gemini") return "";
+    const quota = state.providers.find((provider) => provider.id === "gemini");
+    if (!quota || (!quota.localSession && (quota.account || !quota.error))) return "";
+
+    return `<article class="saved-account-card gemini${quota.localSession ? " is-active" : ""}">
+      <div class="saved-account-top">
+        <span class="provider-symbol">${providerIcon("gemini")}</span>
+        <span class="saved-account-provider">Gemini / Antigravity</span>
+        ${quota.localSession ? '<span class="pill online">Canlı Antigravity</span>' : ""}
+      </div>
+      ${renderAccountQuotas({ ...quota, provider: "gemini", geminiLimit: quota.indicatorWindows?.gemini })}
+      ${quota.updatedAt
+        ? `<div class="saved-account-status"><time>Güncellendi: ${escape(dateTime(quota.updatedAt))}</time></div>`
+        : ""}
+    </article>`;
   }
 
   function renderAccounts() {
@@ -337,44 +379,46 @@
     document.getElementById("account-count").textContent =
       `${filteredAccounts.length} ${filteredAccounts.length === 1 ? "hesap" : "hesap"}`;
 
-    document.getElementById("account-history").innerHTML = filteredAccounts.length
-      ? filteredAccounts
-          .map((account) => {
-            const provider = providerFullNames[account.provider] ?? names[account.provider];
-            const badge = account.active ? "● Aktif" : "Hazır";
-            const switchBtn = account.active
-              ? '<button class="button account-switch" disabled aria-current="true">✓ Aktif Hesap</button>'
-              : `<button class="button primary account-switch" data-switch-account="${account.provider}" data-account-id="${account.id}">Hesaba Geç →</button>`;
+    const accountCards = filteredAccounts
+      .map((account) => {
+        const provider = providerFullNames[account.provider] ?? names[account.provider];
+        const badge = account.active ? "● Aktif" : "Hazır";
+        const switchBtn = account.active
+          ? '<button class="button account-switch" disabled aria-current="true">✓ Aktif Hesap</button>'
+          : `<button class="button primary account-switch" data-switch-account="${account.provider}" data-account-id="${account.id}">Hesaba Geç →</button>`;
 
-            return `<article class="saved-account-card ${account.provider}${account.active ? " is-active" : ""}">
-              <div class="saved-account-top">
-                <span class="provider-symbol">${providerIcon(account.provider)}</span>
-                <span class="saved-account-provider">${escape(provider)}</span>
-                ${account.plan ? `<span class="plan">${escape(account.plan)}</span>` : ""}
-                <span class="pill ${account.active ? "online" : ""}">${badge}</span>
-              </div>
-              <div class="saved-account-identity">
-                <div class="account-avatar">${escape((account.email ?? account.name ?? "?").slice(0, 1).toUpperCase())}</div>
-                <div class="saved-account-copy">
-                  <h3 title="${escape(account.email)}">${escape(account.email)}</h3>
-                  <p>${escape(account.name ? `${account.name} · ` : "")}${escape(account.plan ?? "Oturum")}</p>
-                </div>
-              </div>
-              ${renderAccountQuotas(account)}
-              <div class="saved-account-status">
-                <span class="status-mark ${account.active ? "active" : "saved"}" aria-hidden="true"></span>
-                <span>${account.active ? "Şu an aktif kullanımda" : "Beklemede · Geçişe hazır"}</span>
-                <time>${escape(account.updatedAt ? `Güncellendi: ${account.updatedAt}` : `Son görülme: ${dateTime(account.lastSeen)}`)}</time>
-              </div>
-              <div class="saved-account-actions">
-                ${switchBtn}
-                <button class="button icon-btn" data-refresh-account="${account.id}" title="${escape(account.email)} kotasını yenile">↻</button>
-                <button class="text-button remove-account" data-forget="${account.id}" title="Bu hesabı kaldır">Kaldır</button>
-              </div>
-            </article>`;
-          })
-          .join("")
-      : '<div class="empty-accounts"><span class="empty-accounts-icon" aria-hidden="true">◎</span><strong>Bu filtrede kayıtlı hesap yok</strong><p>Yetkilendirme bağlantısı ve geri dönüş linkiyle hesap eklemek için yukarıdaki "+ Yeni Hesap Ekle" butonuna tıklayın.</p></div>';
+        return `<article class="saved-account-card ${account.provider}${account.active ? " is-active" : ""}">
+          <div class="saved-account-top">
+            <span class="provider-symbol">${providerIcon(account.provider)}</span>
+            <span class="saved-account-provider">${escape(provider)}</span>
+            ${account.plan ? `<span class="plan">${escape(account.plan)}</span>` : ""}
+            <span class="pill ${account.active ? "online" : ""}">${badge}</span>
+          </div>
+          <div class="saved-account-identity">
+            <div class="account-avatar">${escape((account.email ?? account.name ?? "?").slice(0, 1).toUpperCase())}</div>
+            <div class="saved-account-copy">
+              <h3 title="${escape(account.email)}">${escape(account.email)}</h3>
+              <p>${escape(account.name ? `${account.name} · ` : "")}${escape(account.plan ?? "Oturum")}</p>
+            </div>
+          </div>
+          ${renderAccountQuotas(account)}
+          ${renderAccountResetCredits(account)}
+          <div class="saved-account-status">
+            <span class="status-mark ${account.active ? "active" : "saved"}" aria-hidden="true"></span>
+            <span>${account.active ? "Şu an aktif kullanımda" : "Beklemede · Geçişe hazır"}</span>
+            <time>${escape(account.updatedAt ? `Güncellendi: ${account.updatedAt}` : `Son görülme: ${dateTime(account.lastSeen)}`)}</time>
+          </div>
+          <div class="saved-account-actions">
+            ${switchBtn}
+            <button class="button icon-btn" data-refresh-account="${account.id}" title="${escape(account.email)} kotasını yenile">↻</button>
+            <button class="text-button remove-account" data-forget="${account.id}" title="Bu hesabı kaldır">Kaldır</button>
+          </div>
+        </article>`;
+      })
+      .join("");
+    document.getElementById("account-history").innerHTML =
+      renderLocalGeminiQuota() + accountCards ||
+      '<div class="empty-accounts"><span class="empty-accounts-icon" aria-hidden="true">◎</span><strong>Bu filtrede kayıtlı hesap yok</strong><p>Yetkilendirme bağlantısı ve geri dönüş linkiyle hesap eklemek için yukarıdaki "+ Yeni Hesap Ekle" butonuna tıklayın.</p></div>';
   }
 
   const checkbox = (key, value, label, description) =>
@@ -405,12 +449,12 @@
     [
       "showResetTime",
       "Time until reset",
-      "Show days above 1 day; hide minutes above 10 hours.",
+      "Show the time remaining until each limit resets.",
     ],
     [
       "showResetCredits",
       "Codex reset credits",
-      "Show only when credits are available.",
+      "Show a status bar action when credits are available.",
     ],
     [
       "colorize",
@@ -448,10 +492,10 @@
       const p = state.providers.find((provider) => provider.id === providerId);
       if (!p || !s.visibleProviders.includes(p.id)) continue;
       if (!s.visibleIndicators.includes(key)) continue;
-      const windows = p.windows.filter(
-        (w) => p.id !== "gemini" || w.label.startsWith(names[key] + " ·"),
-      );
-      const window = selectStatusWindow(windows);
+      const window = p.id === "gemini"
+        ? p.indicatorWindows?.[key]
+        : selectStatusWindow(p.windows);
+      if (p.id === "gemini" && key !== "gemini" && p.windows.length > 0 && !window) continue;
       const iconOnly = s.statusBarStyle === "icon";
       const icon = s.showIcons || iconOnly ? providerIcon(p.id) + " " : "";
       const ringHtml = window
@@ -471,7 +515,7 @@
       const text = iconOnly
         ? icon
         : icon +
-          (s.statusBarStyle === "full" ? names[key] + " " : "") +
+          (s.statusBarStyle === "full" || key === "argon" || key === "gptClaude" ? names[key] + " " : "") +
           windowText;
       indicators.push(
         `<span class="${s.colorize && window ? tone(window.remainingPercent) : ""}">${text}</span>`,
@@ -612,6 +656,7 @@
       notice.textContent = data.message;
       notice.classList.toggle("error", data.error === true);
       notice.hidden = false;
+      notice.scrollIntoView({ behavior: "smooth", block: "nearest" });
       if (!data.error && modalOpen && /added|imported/i.test(data.message)) {
         modalOpen = false;
         document.getElementById("oauth-modal").hidden = true;

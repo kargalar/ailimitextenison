@@ -7,13 +7,24 @@ import * as http from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { parseResetCreditCount } from "./codex-reset-credits";
+import {
+  buildCodexAuthPayload,
+  parseCodexAuthFile,
+  pickFresherCodexTokens,
+  resolveAccountActiveFlag,
+  shouldFallbackToCurrentAccessToken,
+  shouldRetryQuotaWithRefresh,
+} from "./codex-auth";
 import {
   AccountIdentity,
+  formatCountdownFromEpochMs,
   KnownAccount,
   OAuthSessionView,
   ProviderId,
   QuotaWindow,
 } from "./dashboard-model";
+import { parseGeminiQuotaSummary } from "./gemini-quota";
 import {
   formatCodexRefreshError,
   normalizeCodexTokenExpiry,
@@ -80,12 +91,21 @@ export interface StoredAccountTokens {
   accountId?: string;
   project?: string;
   raw?: string;
+  authMode?: string;
+  oauthProvenance?: unknown;
+  loginOwnerId?: string;
 }
 
 interface PersistedAccountStore {
   version: 2;
   accounts: KnownAccount[];
   tokens: Record<string, StoredAccountTokens>;
+}
+
+interface AccountQuota {
+  windows: QuotaWindow[];
+  plan?: string;
+  resetCredits?: number;
 }
 
 interface ActiveOAuthFlow {
@@ -144,18 +164,6 @@ function decodeJwtPayload(jwt?: string): Record<string, unknown> | undefined {
   } catch {
     return undefined;
   }
-}
-
-export function formatCountdownFromEpochMs(epochMs?: number): string {
-  if (!epochMs || !Number.isFinite(epochMs)) return "unknown";
-  const diffSeconds = Math.max(0, Math.floor((epochMs - Date.now()) / 1000));
-  if (diffSeconds <= 0) return "now";
-  const days = Math.floor(diffSeconds / 86400);
-  const hours = Math.floor((diffSeconds % 86400) / 3600);
-  const minutes = Math.floor((diffSeconds % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  return `${Math.max(1, minutes)}m`;
 }
 
 function clampPercent(value: number): number {
@@ -317,6 +325,7 @@ export class AccountDirectory {
   private tokensCache = new Map<string, StoredAccountTokens>();
   private tokenRefreshes = new Map<string, Promise<StoredAccountTokens>>();
   private manuallySwitchedProviders = new Set<ProviderId>();
+  private switchingProviders = new Set<ProviderId>();
   private activeOAuth?: ActiveOAuthFlow;
   private initialized = false;
 
@@ -386,6 +395,32 @@ export class AccountDirectory {
       }
     }
 
+    const secretTokens = new Map<string, StoredAccountTokens>();
+    const readSecretToken = async (
+      id: string,
+    ): Promise<StoredAccountTokens | undefined> => {
+      if (secretTokens.has(id)) return secretTokens.get(id);
+      const rawSecret = await this.context.secrets.get(secretKey(id));
+      if (!rawSecret) return undefined;
+      try {
+        const tok = JSON.parse(rawSecret) as StoredAccountTokens;
+        if (tok && typeof tok.accessToken === "string") {
+          secretTokens.set(id, tok);
+          return tok;
+        }
+      } catch {
+        // Ignore invalid secret
+      }
+      return undefined;
+    };
+
+    for (const id of mergedMap.keys()) {
+      const secretTok = await readSecretToken(id);
+      if (secretTok) {
+        this.cacheTokens(id, secretTok);
+      }
+    }
+
     const filePath = storeFilePath();
     if (existsSync(filePath)) {
       try {
@@ -405,34 +440,31 @@ export class AccountDirectory {
           }
         }
         if (parsed.tokens && typeof parsed.tokens === "object") {
-          for (const [id, tok] of Object.entries(parsed.tokens)) {
-            if (tok && typeof tok.accessToken === "string") {
-              const normalized = this.cacheTokens(id, tok);
-              await this.context.secrets.store(
-                secretKey(id),
-                JSON.stringify(normalized),
-              );
+          for (const [id, fileTok] of Object.entries(parsed.tokens)) {
+            if (!fileTok || typeof fileTok.accessToken !== "string") continue;
+            const secretTok = await readSecretToken(id);
+            let winner: StoredAccountTokens;
+            if (!secretTok) {
+              winner = fileTok;
+            } else if (
+              fileTok.provider === "codex" &&
+              secretTok.provider === "codex"
+            ) {
+              winner = pickFresherCodexTokens(secretTok, fileTok);
+            } else {
+              const secretExp = secretTok.expiresAt ?? 0;
+              const fileExp = fileTok.expiresAt ?? 0;
+              winner = fileExp > secretExp ? fileTok : secretTok;
             }
+            const normalized = this.cacheTokens(id, winner);
+            await this.context.secrets.store(
+              secretKey(id),
+              JSON.stringify(normalized),
+            );
           }
         }
       } catch {
         // Ignore corrupted store file
-      }
-    }
-
-    for (const id of mergedMap.keys()) {
-      if (!this.tokensCache.has(id)) {
-        const rawSecret = await this.context.secrets.get(secretKey(id));
-        if (rawSecret) {
-          try {
-            const tok = JSON.parse(rawSecret) as StoredAccountTokens;
-            if (tok && typeof tok.accessToken === "string") {
-              this.cacheTokens(id, tok);
-            }
-          } catch {
-            // Ignore invalid secret
-          }
-        }
       }
     }
 
@@ -515,6 +547,9 @@ export class AccountDirectory {
       active: markActive ? true : (existing?.active ?? false),
       sessionSaved: true,
       windows: windows ?? existing?.windows ?? [],
+      resetCredits: existing?.resetCredits,
+      resetCreditsCheckedAt: existing?.resetCreditsCheckedAt,
+      resetCreditsStale: existing?.resetCreditsStale,
       updatedAt: windows ? new Date().toLocaleTimeString() : existing?.updatedAt,
       status: "ok",
       error: undefined,
@@ -544,77 +579,35 @@ export class AccountDirectory {
     if (existsSync(authFile)) {
       try {
         const raw = await readFile(authFile, "utf8");
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        const tokens = (parsed.tokens as Record<string, unknown>) || parsed;
-        const accessToken =
-          typeof tokens.access_token === "string"
-            ? tokens.access_token
-            : typeof tokens.accessToken === "string"
-              ? tokens.accessToken
-              : undefined;
-        const refreshToken =
-          typeof tokens.refresh_token === "string"
-            ? tokens.refresh_token
-            : typeof tokens.refreshToken === "string"
-              ? tokens.refreshToken
-              : undefined;
-        const idToken =
-          typeof tokens.id_token === "string"
-            ? tokens.id_token
-            : typeof tokens.idToken === "string"
-              ? tokens.idToken
-              : undefined;
-        const accountId =
-          typeof tokens.account_id === "string"
-            ? tokens.account_id
-            : typeof tokens.accountId === "string"
-              ? tokens.accountId
-              : undefined;
-        if (accessToken) {
-          const claims = decodeJwtPayload(idToken) ?? decodeJwtPayload(accessToken);
-          const authClaim =
-            claims && typeof claims["https://api.openai.com/auth"] === "object"
-              ? (claims["https://api.openai.com/auth"] as Record<string, unknown>)
-              : undefined;
-          const profileClaim =
-            claims && typeof claims["https://api.openai.com/profile"] === "object"
-              ? (claims["https://api.openai.com/profile"] as Record<string, unknown>)
-              : undefined;
-          const email =
-            (typeof claims?.email === "string" ? claims.email : undefined) ??
-            (typeof profileClaim?.email === "string"
-              ? profileClaim.email
-              : undefined);
-          const name =
-            typeof claims?.name === "string" ? claims.name : undefined;
-          const plan =
-            typeof authClaim?.chatgpt_plan_type === "string"
-              ? authClaim.chatgpt_plan_type
-              : undefined;
-          if (email) {
-            await this.storeAccountWithTokens(
-              {
-                provider: "codex",
-                email,
-                name,
-                plan,
-                connected: true,
-              },
-              {
-                provider: "codex",
-                accessToken,
-                refreshToken,
-                idToken,
-                accountId:
-                  accountId ??
-                  (typeof authClaim?.chatgpt_account_id === "string"
-                    ? authClaim.chatgpt_account_id
-                    : undefined),
-                expiresAt: normalizeCodexTokenExpiry(accessToken),
-              },
-              true,
-            );
-          }
+        const parsed = parseCodexAuthFile(raw);
+        if (parsed?.email) {
+          const id = computeAccountId("codex", parsed.email);
+          const fileTokens: StoredAccountTokens = {
+            provider: "codex",
+            ...parsed.tokens,
+          };
+          const cached = this.tokensCache.get(id);
+          const fresher = cached
+            ? pickFresherCodexTokens(cached, fileTokens)
+            : fileTokens;
+          const mergedTokens: StoredAccountTokens = {
+            ...fresher,
+            authMode: fresher.authMode ?? fileTokens.authMode,
+            oauthProvenance:
+              fresher.oauthProvenance ?? fileTokens.oauthProvenance,
+            loginOwnerId: fresher.loginOwnerId ?? fileTokens.loginOwnerId,
+          };
+          await this.storeAccountWithTokens(
+            {
+              provider: "codex",
+              email: parsed.email,
+              name: parsed.name,
+              plan: parsed.plan,
+              connected: true,
+            },
+            mergedTokens,
+            !this.switchingProviders.has("codex"),
+          );
         }
       } catch {
         // Ignore invalid ~/.codex/auth.json
@@ -979,16 +972,16 @@ export class AccountDirectory {
     }
   }
 
-  list(): KnownAccount[] {
+  list(provider?: ProviderId): KnownAccount[] {
     const history = this.context.globalState.get<KnownAccount[]>(
       HISTORY_KEY,
       [],
     );
-    return history.map((account) => {
+    const accounts = provider
+      ? history.filter((account) => account.provider === provider)
+      : history;
+    return accounts.map((account) => {
       const currentActive = this.current.get(account.provider);
-      const isActive =
-        currentActive?.connected === true &&
-        currentActive.email?.toLowerCase() === account.email?.toLowerCase();
       const windows = account.windows?.map((w) => ({
         ...w,
         resetLabel: w.resetsAt
@@ -997,7 +990,7 @@ export class AccountDirectory {
       }));
       return {
         ...account,
-        active: isActive || account.active,
+        active: resolveAccountActiveFlag(account, currentActive),
         sessionSaved: this.tokensCache.has(account.id) || account.sessionSaved,
         windows,
       };
@@ -1652,6 +1645,65 @@ export class AccountDirectory {
     };
   }
 
+  private codexAuthFilePath(): string {
+    const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+    return join(codexHome, "auth.json");
+  }
+
+  private async syncFresherCodexTokenFromDisk(
+    id: string,
+    current: StoredAccountTokens,
+  ): Promise<StoredAccountTokens> {
+    if (current.provider !== "codex") return current;
+    const authFile = this.codexAuthFilePath();
+    if (!existsSync(authFile)) return current;
+
+    try {
+      const raw = await readFile(authFile, "utf8");
+      const parsed = parseCodexAuthFile(raw);
+      if (!parsed) return current;
+
+      const matchesEmail = Boolean(
+        parsed.email && computeAccountId("codex", parsed.email) === id,
+      );
+      const matchesAccountId = Boolean(
+        current.accountId &&
+          parsed.tokens.accountId &&
+          parsed.tokens.accountId === current.accountId,
+      );
+      if (!matchesEmail && !matchesAccountId) return current;
+
+      const fileTokens: StoredAccountTokens = {
+        provider: "codex",
+        ...parsed.tokens,
+      };
+      const winner = pickFresherCodexTokens(current, fileTokens);
+      const merged: StoredAccountTokens = {
+        ...winner,
+        authMode: winner.authMode ?? fileTokens.authMode,
+        oauthProvenance: winner.oauthProvenance ?? fileTokens.oauthProvenance,
+        loginOwnerId: winner.loginOwnerId ?? fileTokens.loginOwnerId,
+      };
+
+      const changed =
+        merged.accessToken !== current.accessToken ||
+        merged.refreshToken !== current.refreshToken ||
+        merged.authMode !== current.authMode ||
+        merged.oauthProvenance !== current.oauthProvenance ||
+        merged.loginOwnerId !== current.loginOwnerId;
+      if (!changed) return current;
+
+      const normalized = this.cacheTokens(id, merged);
+      await this.context.secrets.store(
+        secretKey(id),
+        JSON.stringify(normalized),
+      );
+      return normalized;
+    } catch {
+      return current;
+    }
+  }
+
   private async ensureValidAccessToken(
     id: string,
     tokens: StoredAccountTokens,
@@ -1662,9 +1714,18 @@ export class AccountDirectory {
       cachedTokens !== undefined &&
       (cachedTokens.accessToken !== tokens.accessToken ||
         cachedTokens.refreshToken !== tokens.refreshToken);
-    const latestTokens = cachedTokens ?? tokens;
+    let latestTokens = cachedTokens ?? tokens;
+    let syncedChanged = false;
+    if (latestTokens.provider === "codex") {
+      const synced = await this.syncFresherCodexTokenFromDisk(id, latestTokens);
+      syncedChanged =
+        synced.accessToken !== latestTokens.accessToken ||
+        synced.refreshToken !== latestTokens.refreshToken;
+      latestTokens = synced;
+    }
+
     const isExpired =
-      (!tokenSnapshotIsStale && forceRefresh) ||
+      (!tokenSnapshotIsStale && !syncedChanged && forceRefresh) ||
       !latestTokens.accessToken ||
       (latestTokens.expiresAt !== undefined &&
         latestTokens.expiresAt <= Date.now() + 2 * 60 * 1000);
@@ -1717,19 +1778,54 @@ export class AccountDirectory {
       return tokens;
     }
 
-    this.cacheTokens(id, updated);
-    await this.context.secrets.store(secretKey(id), JSON.stringify(updated));
-    return updated;
+    const normalized = this.cacheTokens(id, updated);
+    await this.context.secrets.store(secretKey(id), JSON.stringify(normalized));
+
+    if (normalized.provider === "codex") {
+      const currentAccounts = this.context.globalState.get<KnownAccount[]>(
+        HISTORY_KEY,
+        [],
+      );
+      await this.saveAccountsList(currentAccounts);
+
+      let matchesDisk = false;
+      const authFile = this.codexAuthFilePath();
+      if (existsSync(authFile)) {
+        try {
+          const parsed = parseCodexAuthFile(await readFile(authFile, "utf8"));
+          if (parsed) {
+            matchesDisk = Boolean(
+              (parsed.email &&
+                computeAccountId("codex", parsed.email) === id) ||
+                (normalized.accountId &&
+                  parsed.tokens.accountId === normalized.accountId),
+            );
+          }
+        } catch {
+          // Ignore unreadable auth.json
+        }
+      }
+      const matchesActiveState = currentAccounts.some(
+        (acc) => acc.id === id && acc.provider === "codex" && acc.active,
+      );
+      if (matchesDisk || matchesActiveState) {
+        await this.switchCodexAccount(normalized).catch(() => undefined);
+      }
+    }
+
+    return normalized;
   }
 
-  async refreshAllAccountQuotas(): Promise<void> {
+  async refreshAllAccountQuotas(skipAccountId?: string): Promise<void> {
     await this.ensureInitialized();
     const accounts = this.context.globalState.get<KnownAccount[]>(
       HISTORY_KEY,
       [],
     );
     await Promise.allSettled(
-      accounts.map((acc) => this.refreshAccountQuota(acc.id, false)),
+      accounts
+        .filter((account) => account.id !== skipAccountId)
+        .map((account) => this.refreshAccountQuota(account.id, false)),
     );
     await this.saveAccountsList(
       this.context.globalState.get<KnownAccount[]>(HISTORY_KEY, []),
@@ -1742,25 +1838,31 @@ export class AccountDirectory {
       HISTORY_KEY,
       [],
     );
-    const idx = accounts.findIndex((a) => a.id === id);
-    if (idx < 0) return;
+    const initialAccount = accounts.find((a) => a.id === id);
+    if (!initialAccount) return;
 
-    const account = accounts[idx];
     const rawTok = this.tokensCache.get(id);
     if (!rawTok) {
-      account.status = "expired";
-      account.error = "No saved OAuth token; please re-authenticate.";
+      initialAccount.status = "expired";
+      initialAccount.error = "No saved OAuth token; please re-authenticate.";
+      if (initialAccount.resetCredits !== undefined) {
+        initialAccount.resetCreditsStale = true;
+      }
       if (persistImmediately) await this.saveAccountsList(accounts);
       return;
     }
 
+    let updatePatch: Partial<KnownAccount>;
     try {
       let tokens = await this.ensureValidAccessToken(id, rawTok, false);
-      let result: { windows: QuotaWindow[]; plan?: string };
+      let result: AccountQuota;
       try {
         result = await this.fetchQuotaForTokens(tokens);
       } catch (firstErr) {
-        if (tokens.refreshToken) {
+        if (
+          tokens.refreshToken &&
+          shouldRetryQuotaWithRefresh(tokens.provider, firstErr)
+        ) {
           tokens = await this.ensureValidAccessToken(id, tokens, true);
           result = await this.fetchQuotaForTokens(tokens);
         } else {
@@ -1768,27 +1870,49 @@ export class AccountDirectory {
         }
       }
 
-      accounts[idx] = {
-        ...account,
-        plan: result.plan ?? account.plan,
+      updatePatch = {
+        plan: result.plan ?? initialAccount.plan,
         windows: result.windows,
+        resetCredits: result.resetCredits ?? initialAccount.resetCredits,
+        resetCreditsCheckedAt:
+          result.resetCredits === undefined
+            ? initialAccount.resetCreditsCheckedAt
+            : Date.now(),
+        resetCreditsStale:
+          result.resetCredits === undefined &&
+          initialAccount.resetCredits !== undefined
+            ? true
+            : undefined,
         updatedAt: new Date().toLocaleTimeString(),
         status: "ok",
         error: undefined,
         sessionSaved: true,
       };
     } catch (error) {
-      accounts[idx] = {
-        ...account,
+      updatePatch = {
         status: "error",
         error: error instanceof Error ? error.message : String(error),
+        resetCreditsStale:
+          initialAccount.resetCredits === undefined ? undefined : true,
       };
     }
 
+    const latestAccounts = this.context.globalState.get<KnownAccount[]>(
+      HISTORY_KEY,
+      [],
+    );
+    const latestIdx = latestAccounts.findIndex((a) => a.id === id);
+    if (latestIdx < 0) return;
+
+    latestAccounts[latestIdx] = {
+      ...latestAccounts[latestIdx],
+      ...updatePatch,
+    };
+
     if (persistImmediately) {
-      await this.saveAccountsList(accounts);
+      await this.saveAccountsList(latestAccounts);
     } else {
-      await this.context.globalState.update(HISTORY_KEY, accounts);
+      await this.context.globalState.update(HISTORY_KEY, latestAccounts);
     }
   }
 
@@ -1803,12 +1927,12 @@ export class AccountDirectory {
       HISTORY_KEY,
       [],
     );
-    let activeAcc = accounts.find((a) => a.provider === provider && a.active);
-    if (!activeAcc && identity?.email) {
-      activeAcc = accounts.find(
-        (a) => a.provider === provider && a.email === identity.email,
-      );
-    }
+    const email = identity?.email?.toLowerCase();
+    const activeAcc = accounts.find(
+      (account) =>
+        account.provider === provider &&
+        (email ? account.email?.toLowerCase() === email : account.active),
+    );
     if (activeAcc) {
       activeAcc.windows = windows;
       activeAcc.updatedAt = new Date().toLocaleTimeString();
@@ -1822,7 +1946,7 @@ export class AccountDirectory {
 
   private async fetchQuotaForTokens(
     tokens: StoredAccountTokens,
-  ): Promise<{ windows: QuotaWindow[]; plan?: string }> {
+  ): Promise<AccountQuota> {
     if (tokens.provider === "codex") {
       return this.fetchCodexQuotaDirect(tokens);
     }
@@ -1834,7 +1958,7 @@ export class AccountDirectory {
 
   private async fetchCodexQuotaDirect(
     tokens: StoredAccountTokens,
-  ): Promise<{ windows: QuotaWindow[]; plan?: string }> {
+  ): Promise<AccountQuota> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${tokens.accessToken}`,
       Accept: "application/json",
@@ -1902,7 +2026,11 @@ export class AccountDirectory {
     if (primary) windows.push(primary);
     if (secondary) windows.push(secondary);
 
-    return { windows, plan };
+    return {
+      windows,
+      plan,
+      resetCredits: parseResetCreditCount(data.rate_limit_reset_credits),
+    };
   }
 
   private async fetchGeminiQuotaDirect(
@@ -1919,6 +2047,7 @@ export class AccountDirectory {
       {
         method: "POST",
         headers: commonHeaders,
+        signal: AbortSignal.timeout(AUTH_TIMEOUT_MS),
         body: JSON.stringify({
           metadata: {
             ideType: "ANTIGRAVITY",
@@ -1952,116 +2081,18 @@ export class AccountDirectory {
       (typeof paidTier?.name === "string" ? paidTier.name : undefined) ??
       (typeof currentTier?.name === "string" ? currentTier.name : undefined);
 
-    const [summaryRes, modelsRes] = await Promise.all([
-      fetch(`${CLOUDCODE_BASE_URL}/v1internal:retrieveUserQuotaSummary`, {
+    const summaryRes = await fetch(
+      `${CLOUDCODE_BASE_URL}/v1internal:retrieveUserQuotaSummary`,
+      {
         method: "POST",
         headers: commonHeaders,
         body: JSON.stringify({ project }),
-      }),
-      fetch(`${CLOUDCODE_BASE_URL}/v1internal:fetchAvailableModels`, {
-        method: "POST",
-        headers: commonHeaders,
-        body: JSON.stringify({ project }),
-      }),
-    ]);
-
-    const windows: QuotaWindow[] = [];
-
-    if (summaryRes.ok) {
-      const summaryData = (await summaryRes.json()) as Record<string, unknown>;
-      const groups = Array.isArray(summaryData.groups)
-        ? (summaryData.groups as Array<Record<string, unknown>>)
-        : [];
-      for (const group of groups) {
-        const groupName =
-          typeof group.displayName === "string" ? group.displayName : "Quota";
-        const buckets = Array.isArray(group.buckets)
-          ? (group.buckets as Array<Record<string, unknown>>)
-          : [];
-        if (buckets.length === 0) continue;
-
-        const weeklyBucket = buckets.find(
-          (b) =>
-            typeof b === "object" &&
-            b !== null &&
-            (b as Record<string, unknown>).window === "weekly",
-        ) as Record<string, unknown> | undefined;
-        const isWeeklyZero =
-          weeklyBucket !== undefined &&
-          typeof weeklyBucket.remainingFraction === "number" &&
-          weeklyBucket.remainingFraction <= 0;
-
-        const shortLabel = /argon/i.test(groupName)
-          ? "Argon"
-          : /gemini/i.test(groupName)
-            ? "Gemini"
-            : /claude|gpt/i.test(groupName)
-              ? "GPT/Claude"
-              : groupName;
-
-        for (const bucket of buckets) {
-          if (!bucket || typeof bucket !== "object") continue;
-          const b = bucket as Record<string, unknown>;
-          const windowType =
-            b.window === "weekly"
-              ? "Weekly"
-              : b.window === "5h"
-                ? "5-hour"
-                : typeof b.window === "string"
-                  ? b.window
-                  : "";
-          let frac =
-            typeof b.remainingFraction === "number" ? b.remainingFraction : 1;
-          if (b.window === "5h" && isWeeklyZero) {
-            frac = 0;
-          }
-          const resetTimeStr =
-            typeof b.resetTime === "string" ? b.resetTime : undefined;
-          const resetsAt = resetTimeStr ? Date.parse(resetTimeStr) : undefined;
-          windows.push({
-            label: windowType ? `${shortLabel} · ${windowType}` : shortLabel,
-            remainingPercent: clampPercent(frac * 100),
-            resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined,
-            resetLabel: formatCountdownFromEpochMs(resetsAt),
-          });
-        }
-      }
-    }
-
-    if (windows.length === 0 && modelsRes.ok) {
-      const modelsData = (await modelsRes.json()) as Record<string, unknown>;
-      const modelsMap =
-        modelsData.models && typeof modelsData.models === "object"
-          ? (modelsData.models as Record<string, Record<string, unknown>>)
-          : {};
-      const preferred = [
-        ["gemini-argon-wtu-weekly", "Argon"],
-        ["gemini-3.1-pro-high", "Gemini Pro"],
-        ["gemini-3-flash", "Gemini Flash"],
-        ["claude-sonnet-4-6", "Claude Sonnet"],
-        ["gpt-oss-120b-medium", "GPT-OSS"],
-      ] as const;
-      for (const [key, label] of preferred) {
-        const m = modelsMap[key];
-        const q =
-          m && typeof m.quotaInfo === "object"
-            ? (m.quotaInfo as Record<string, unknown>)
-            : undefined;
-        if (!q) continue;
-        const frac =
-          typeof q.remainingFraction === "number" ? q.remainingFraction : 1;
-        const resetStr =
-          typeof q.resetTime === "string" ? q.resetTime : undefined;
-        const resetsAt = resetStr ? Date.parse(resetStr) : undefined;
-        windows.push({
-          label,
-          remainingPercent: clampPercent(frac * 100),
-          resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined,
-          resetLabel: formatCountdownFromEpochMs(resetsAt),
-        });
-      }
-    }
-
+        signal: AbortSignal.timeout(AUTH_TIMEOUT_MS),
+      },
+    );
+    if (!summaryRes.ok) throw new Error(`Gemini quota summary HTTP ${summaryRes.status}`);
+    const windows = parseGeminiQuotaSummary(await summaryRes.json());
+    if (windows.length === 0) throw new Error("Gemini reported no subscription limits for this account.");
     return { windows, plan };
   }
 
@@ -2135,50 +2166,66 @@ export class AccountDirectory {
       );
     }
 
-    const tokens = await this.ensureValidAccessToken(id, rawTokens, false);
+    this.switchingProviders.add(provider);
+    try {
+      const syncedTokens =
+        provider === "codex"
+          ? await this.syncFresherCodexTokenFromDisk(id, rawTokens)
+          : rawTokens;
 
-    if (provider === "codex") {
-      await this.switchCodexAccount(tokens);
-    } else if (provider === "gemini") {
-      await this.switchGeminiAccount(targetAccount, tokens);
-    } else if (provider === "claude") {
-      await this.switchClaudeAccount(tokens);
-    }
-
-    for (const acc of accounts) {
-      if (acc.provider === provider) {
-        acc.active = acc.id === id;
-        if (acc.id === id) {
-          acc.lastSeen = new Date().toISOString();
+      let tokens: StoredAccountTokens;
+      try {
+        tokens = await this.ensureValidAccessToken(id, syncedTokens, false);
+      } catch (err) {
+        if (
+          provider === "codex" &&
+          shouldFallbackToCurrentAccessToken(syncedTokens)
+        ) {
+          tokens = syncedTokens;
+        } else {
+          throw err;
         }
       }
+
+      if (provider === "codex") {
+        await this.switchCodexAccount(tokens);
+      } else if (provider === "gemini") {
+        await this.switchGeminiAccount(targetAccount, tokens);
+      } else if (provider === "claude") {
+        await this.switchClaudeAccount(tokens);
+      }
+
+      const latestAccounts = this.context.globalState.get<KnownAccount[]>(
+        HISTORY_KEY,
+        [],
+      );
+      for (const acc of latestAccounts) {
+        if (acc.provider === provider) {
+          acc.active = acc.id === id;
+          if (acc.id === id) {
+            acc.lastSeen = new Date().toISOString();
+          }
+        }
+      }
+
+      this.current.set(provider, {
+        provider,
+        email: targetAccount.email,
+        name: targetAccount.name,
+        plan: targetAccount.plan,
+        connected: true,
+      });
+
+      await this.saveAccountsList(latestAccounts);
+      this.manuallySwitchedProviders.add(provider);
+    } finally {
+      this.switchingProviders.delete(provider);
     }
-
-    this.current.set(provider, {
-      provider,
-      email: targetAccount.email,
-      name: targetAccount.name,
-      plan: targetAccount.plan,
-      connected: true,
-    });
-
-    await this.saveAccountsList(accounts);
-    this.manuallySwitchedProviders.add(provider);
   }
 
   private async switchCodexAccount(tokens: StoredAccountTokens): Promise<void> {
-    const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
-    const target = join(codexHome, "auth.json");
-    const payload = {
-      OPENAI_API_KEY: null,
-      tokens: {
-        id_token: tokens.idToken ?? "",
-        access_token: tokens.accessToken,
-        refresh_token: tokens.refreshToken ?? "",
-        account_id: tokens.accountId ?? "",
-      },
-      last_refresh: new Date().toISOString(),
-    };
+    const target = this.codexAuthFilePath();
+    const payload = buildCodexAuthPayload(tokens);
     await this.atomicWriteFile(target, `${JSON.stringify(payload, null, 2)}\n`);
   }
 
@@ -2296,18 +2343,46 @@ export class AccountDirectory {
 
   private async atomicWriteFile(target: string, contents: string): Promise<void> {
     const temporaryPath = `${target}.${randomUUID()}.tmp`;
+    const lockCodes = new Set(["EPERM", "EBUSY", "EACCES"]);
+    const retryDelaysMs = [60, 120, 240];
     try {
       await mkdir(dirname(target), { recursive: true });
       await writeFile(temporaryPath, contents, {
         encoding: "utf8",
         mode: 0o600,
       });
-      await rename(temporaryPath, target);
+
+      let renamed = false;
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+        try {
+          await rename(temporaryPath, target);
+          renamed = true;
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (!code || !lockCodes.has(code)) {
+            throw err;
+          }
+          if (attempt < retryDelaysMs.length) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, retryDelaysMs[attempt]),
+            );
+          }
+        }
+      }
+
+      if (!renamed) {
+        await writeFile(target, contents, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+      }
     } catch (error) {
-      await rm(temporaryPath, { force: true }).catch(() => undefined);
       throw new Error(
         `Could not write credential file (${target}): ${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      await rm(temporaryPath, { force: true }).catch(() => undefined);
     }
   }
 

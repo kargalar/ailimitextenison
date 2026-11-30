@@ -35,6 +35,8 @@ export interface AccountIdentity {
 export interface QuotaWindow {
   label: string;
   remainingPercent: number;
+  indicator?: IndicatorId;
+  period?: string;
   resetsAt?: number;
   resetLabel: string;
 }
@@ -45,6 +47,10 @@ export interface KnownAccount extends AccountIdentity {
   active: boolean;
   sessionSaved: boolean;
   windows?: QuotaWindow[];
+  geminiLimit?: QuotaWindow;
+  resetCredits?: number;
+  resetCreditsCheckedAt?: number;
+  resetCreditsStale?: boolean;
   updatedAt?: string;
   error?: string;
   status?: "ok" | "expired" | "error" | "loading";
@@ -64,6 +70,8 @@ export interface ProviderQuota {
   name: string;
   source: string;
   windows: QuotaWindow[];
+  indicatorWindows?: Partial<Record<IndicatorId, QuotaWindow>>;
+  localSession?: boolean;
   account?: AccountIdentity;
   updatedAt?: string;
   error?: string;
@@ -73,7 +81,8 @@ export interface DashboardState {
   providers: ProviderQuota[];
   accounts: KnownAccount[];
   settings: DisplaySettings;
-  resetCredits: number;
+  resetCredits?: number;
+  resetCreditsStale?: boolean;
   refreshing: boolean;
   oauthSession?: OAuthSessionView;
 }
@@ -149,6 +158,18 @@ export function getRingIcon(remaining: number): string {
   const clamped = Math.max(0, Math.min(100, remaining));
   const step = Math.round(clamped / 5) * 5;
   return `$(ai-limit-ring-${step})`;
+}
+
+export function formatCountdownFromEpochMs(epochMs?: number): string {
+  if (!epochMs || !Number.isFinite(epochMs)) return "unknown";
+  const diffSeconds = Math.max(0, Math.floor((epochMs - Date.now()) / 1000));
+  if (diffSeconds <= 0) return "now";
+  const days = Math.floor(diffSeconds / 86400);
+  const hours = Math.floor((diffSeconds % 86400) / 3600);
+  const minutes = Math.floor((diffSeconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${Math.max(1, minutes)}m`;
 }
 
 export function statusText(

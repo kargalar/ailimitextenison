@@ -9,7 +9,7 @@ The extension shows the available limit percentage, time until renewal, and the 
 | Status bar group | Displayed information                                                                           | Data source                                                |
 | ---------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | **Codex**        | Remaining percentage and renewal time in usage windows, plus reset credits when available       | Local Codex CLI `app-server`                               |
-| **Gemini**       | Separate limits and weekly renewal times for the Gemini, Other, and Argon model groups         | Local quota service of the running Antigravity application |
+| **Gemini**       | The lowest remaining limit for each model group in the status bar, with all reported windows in the dashboard | Antigravity CLI `/usage`, the legacy Windows quota service, or saved Gemini OAuth sessions |
 | **Claude**       | Five-hour and weekly usage; Sonnet and Opus weekly limits when included in the account response | Claude Code Pro/Max OAuth subscription session             |
 
 Click any limit item in the status bar to open the dashboard as a tab in the VS Code editor area. The **AI Limit Status: Open Dashboard** command also opens it when all status indicators are hidden.
@@ -33,7 +33,7 @@ Codex and Claude session snapshots are stored in VS Code SecretStorage and resto
 
 - VS Code 1.90 or later
 - **Codex limits:** The Codex CLI must be installed and signed in to a Codex account.
-- **Gemini, Other, and Argon limits:** Antigravity must be running and signed in. This integration uses Windows PowerShell.
+- **Gemini, Other, and Argon limits:** Sign in to Antigravity and install the [Antigravity CLI](https://antigravity.google/docs/cli-install). Older Windows installations can use the running Antigravity application's local quota service.
 - **Claude subscription limits:** You must be signed in to Claude Code with a Claude Pro or Max OAuth account. Authentication with an API key alone does not show subscription usage.
 
 ## Installation

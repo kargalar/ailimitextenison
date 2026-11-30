@@ -2,7 +2,7 @@
   "name": "ai-limit-status",
   "displayName": "AI Limit Status",
   "description": "Displays Codex, Gemini, Argon, Other, and Claude subscription limits in one VS Code extension.",
-  "version": "1.4.5",
+  "version": "1.4.7",
   "publisher": "local-tools",
   "license": "MIT",
   "engines": {
